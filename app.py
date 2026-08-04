@@ -19,8 +19,9 @@ except ImportError:
 ROOT = Path(__file__).parent
 DATA_DIR = ROOT / "data"
 DB_PATH = Path(os.environ.get("CORE_DB_PATH", DATA_DIR / "core.db"))
-DATABASE_URL = os.environ.get("DATABASE_URL")
+DATABASE_URL = os.environ.get("DATABASE_URL") or os.environ.get("POSTGRES_URL") or os.environ.get("NEON_DATABASE_URL")
 USING_POSTGRES = bool(DATABASE_URL)
+VERCEL_SETUP_REQUIRED = bool(os.environ.get("VERCEL") and not DATABASE_URL)
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
@@ -153,7 +154,7 @@ def validate_note(data, updating=False):
 
 
 @app.get("/")
-def index(): return render_template("index.html")
+def index(): return render_template("vercel_setup.html") if VERCEL_SETUP_REQUIRED else render_template("index.html")
 
 
 @app.after_request
@@ -163,7 +164,9 @@ def disable_cache_for_app_data(response):
     return response
 
 @app.get("/api/health")
-def health(): return jsonify(status="ok", database=str(DB_PATH.name))
+def health():
+    if VERCEL_SETUP_REQUIRED: return jsonify(status="setup_required", error="Configurá DATABASE_URL o POSTGRES_URL en Vercel."), 503
+    return jsonify(status="ok", database="postgres" if USING_POSTGRES else str(DB_PATH.name))
 
 @app.get("/api/notes")
 def list_notes():
@@ -401,5 +404,5 @@ def import_markdown():
     conn.commit();conn.close();return jsonify(imported=count)
 
 
-init_db()
+if not VERCEL_SETUP_REQUIRED: init_db()
 if __name__ == "__main__": app.run(host=os.environ.get("CORE_HOST","127.0.0.1"),port=int(os.environ.get("CORE_PORT","5050")),debug=os.environ.get("FLASK_DEBUG")=="1")
