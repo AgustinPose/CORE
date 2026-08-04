@@ -9,12 +9,33 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template, request, send_file
 
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+    dict_row = None
+
 ROOT = Path(__file__).parent
 DATA_DIR = ROOT / "data"
 DB_PATH = Path(os.environ.get("CORE_DB_PATH", DATA_DIR / "core.db"))
+DATABASE_URL = os.environ.get("DATABASE_URL")
+USING_POSTGRES = bool(DATABASE_URL)
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
+
+
+class PostgresConnection:
+    """Small compatibility layer so local SQLite and hosted Postgres share the API."""
+    def __init__(self, conn): self.conn = conn
+    def execute(self, query, params=()):
+        query = query.replace("?", "%s").replace(" COLLATE NOCASE", "")
+        if query.lstrip().upper().startswith("INSERT OR IGNORE"):
+            query = query.replace("INSERT OR IGNORE", "INSERT", 1) + " ON CONFLICT DO NOTHING"
+        return self.conn.execute(query, params)
+    def commit(self): self.conn.commit()
+    def close(self): self.conn.close()
 
 
 def now():
@@ -22,6 +43,9 @@ def now():
 
 
 def db():
+    if USING_POSTGRES:
+        if psycopg is None: raise RuntimeError("Postgres is configured but psycopg is not installed.")
+        return PostgresConnection(psycopg.connect(DATABASE_URL, row_factory=dict_row))
     DATA_DIR.mkdir(exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -31,7 +55,18 @@ def db():
 
 def init_db():
     conn = db()
-    conn.executescript("""
+    if USING_POSTGRES:
+        statements = [
+            "CREATE TABLE IF NOT EXISTS projects (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'activo', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS notes (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, note_type TEXT NOT NULL DEFAULT 'Idea', status TEXT NOT NULL DEFAULT 'Inbox', project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL, source TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS tags (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS note_tags (note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, tag_id BIGINT NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(note_id, tag_id))",
+            "CREATE TABLE IF NOT EXISTS note_links (id BIGSERIAL PRIMARY KEY, source_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, target_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, relationship TEXT DEFAULT 'Relacionada', created_at TEXT NOT NULL, UNIQUE(source_note_id, target_note_id, relationship), CHECK(source_note_id != target_note_id))",
+            "CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title)", "CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type)", "CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status)", "CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id)", "CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at)", "CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at)"
+        ]
+        for statement in statements: conn.execute(statement)
+    else:
+        conn.executescript("""
     CREATE TABLE IF NOT EXISTS projects (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT DEFAULT '',
       status TEXT NOT NULL DEFAULT 'activo', created_at TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -61,11 +96,23 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id);
     CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at);
     CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at);
-    """)
+        """)
     stamp = now()
     for name in ("CORE", "Marca personal", "La Vieja", "Facultad"):
         conn.execute("INSERT OR IGNORE INTO projects(name, created_at, updated_at) VALUES (?, ?, ?)", (name, stamp, stamp))
     conn.commit(); conn.close()
+
+
+def count_value(row):
+    return next(iter(row.values())) if isinstance(row, dict) else row[0]
+
+
+def inserted_id(conn, cursor, table):
+    if not USING_POSTGRES: return cursor.lastrowid
+    return count_value(conn.execute("SELECT currval(pg_get_serial_sequence(?, 'id'))", (table,)).fetchone())
+
+
+INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + ((psycopg.IntegrityError,) if psycopg else ())
 
 
 def row_note(conn, note):
@@ -132,7 +179,7 @@ def list_notes():
     limit=min(max(int(request.args.get("limit", 100)),1),250); offset=max(int(request.args.get("offset",0)),0)
     where=(" WHERE "+" AND ".join(clauses)) if clauses else ""
     rows=conn.execute(NOTE_SQL+where+f" ORDER BY {order} LIMIT ? OFFSET ?", args+[limit, offset]).fetchall()
-    total=conn.execute("SELECT COUNT(*) FROM notes n"+where, args).fetchone()[0]
+    total=count_value(conn.execute("SELECT COUNT(*) FROM notes n"+where, args).fetchone())
     result={"notes":[row_note(conn,r) for r in rows], "total":total}; conn.close(); return jsonify(result)
 
 
@@ -142,7 +189,7 @@ def create_note():
     if error: return jsonify(error=error),400
     conn=db(); stamp=now(); project_id=data.get("project_id") or None
     cur=conn.execute("INSERT INTO notes(title,content,note_type,status,project_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (str(data.get("title","")).strip(),data["content"].strip(),data.get("note_type") or "Idea",data.get("status") or "Inbox",project_id,str(data.get("source","")).strip(),stamp,stamp))
-    set_tags(conn,cur.lastrowid,data.get("tags",[])); conn.commit(); result=get_note(conn,cur.lastrowid); conn.close(); return jsonify(result),201
+    note_id=inserted_id(conn,cur,"notes"); set_tags(conn,note_id,data.get("tags",[])); conn.commit(); result=get_note(conn,note_id); conn.close(); return jsonify(result),201
 
 
 @app.route("/api/notes/<int:note_id>", methods=["GET","PUT","DELETE"])
@@ -176,8 +223,8 @@ def projects():
         data=payload(); name=str(data.get("name","")).strip()
         if not name: conn.close(); return jsonify(error="El nombre es obligatorio."),400
         try:
-            stamp=now(); cur=conn.execute("INSERT INTO projects(name,description,status,created_at,updated_at) VALUES(?,?,?,?,?)",(name,str(data.get("description","")).strip(),data.get("status","activo"),stamp,stamp)); conn.commit(); item=dict(conn.execute("SELECT * FROM projects WHERE id=?",(cur.lastrowid,)).fetchone()); conn.close(); return jsonify(item),201
-        except sqlite3.IntegrityError: conn.close(); return jsonify(error="Ya existe un proyecto con ese nombre."),409
+            stamp=now(); cur=conn.execute("INSERT INTO projects(name,description,status,created_at,updated_at) VALUES(?,?,?,?,?)",(name,str(data.get("description","")).strip(),data.get("status","activo"),stamp,stamp)); project_id=inserted_id(conn,cur,"projects"); conn.commit(); item=dict(conn.execute("SELECT * FROM projects WHERE id=?",(project_id,)).fetchone()); conn.close(); return jsonify(item),201
+        except INTEGRITY_ERRORS: conn.close(); return jsonify(error="Ya existe un proyecto con ese nombre."),409
     rows=conn.execute("SELECT p.*, COUNT(n.id) AS note_count FROM projects p LEFT JOIN notes n ON n.project_id=p.id GROUP BY p.id ORDER BY p.status, p.name COLLATE NOCASE").fetchall()
     result=[]
     for row in rows:
@@ -196,7 +243,7 @@ def project_detail(project_id):
         if key in data: fields.append(f"{key}=?"); vals.append(str(data[key]).strip())
     if not fields: conn.close(); return jsonify(error="Sin cambios."),400
     try: vals += [now(),project_id]; conn.execute("UPDATE projects SET "+", ".join(fields)+", updated_at=? WHERE id=?",vals); conn.commit(); item=dict(conn.execute("SELECT * FROM projects WHERE id=?",(project_id,)).fetchone()); conn.close(); return jsonify(item)
-    except sqlite3.IntegrityError: conn.close(); return jsonify(error="Ya existe un proyecto con ese nombre."),409
+    except INTEGRITY_ERRORS: conn.close(); return jsonify(error="Ya existe un proyecto con ese nombre."),409
 
 
 @app.route("/api/tags",methods=["GET","POST"])
@@ -205,8 +252,8 @@ def tags():
     if request.method=="POST":
         name=str(payload().get("name","")).strip()
         if not name: conn.close(); return jsonify(error="El nombre es obligatorio."),400
-        try: cur=conn.execute("INSERT INTO tags(name,created_at) VALUES(?,?)",(name,now())); conn.commit(); item=dict(conn.execute("SELECT * FROM tags WHERE id=?",(cur.lastrowid,)).fetchone()); conn.close(); return jsonify(item),201
-        except sqlite3.IntegrityError: conn.close(); return jsonify(error="Ese tag ya existe."),409
+        try: cur=conn.execute("INSERT INTO tags(name,created_at) VALUES(?,?)",(name,now())); tag_id=inserted_id(conn,cur,"tags"); conn.commit(); item=dict(conn.execute("SELECT * FROM tags WHERE id=?",(tag_id,)).fetchone()); conn.close(); return jsonify(item),201
+        except INTEGRITY_ERRORS: conn.close(); return jsonify(error="Ese tag ya existe."),409
     rows=conn.execute("SELECT t.*,COUNT(nt.note_id) AS note_count FROM tags t LEFT JOIN note_tags nt ON nt.tag_id=t.id GROUP BY t.id ORDER BY t.name COLLATE NOCASE").fetchall(); result=[dict(r) for r in rows]; conn.close(); return jsonify(result)
 
 
@@ -223,8 +270,8 @@ def note_links(note_id):
         try: target=int(data.get("target_note_id")); assert target != note_id
         except: conn.close(); return jsonify(error="Elegí otra nota para relacionar."),400
         if not conn.execute("SELECT 1 FROM notes WHERE id=?",(target,)).fetchone(): conn.close(); return jsonify(error="La nota relacionada no existe."),404
-        try: cur=conn.execute("INSERT INTO note_links(source_note_id,target_note_id,relationship,created_at) VALUES(?,?,?,?)",(note_id,target,data.get("relationship") or "Relacionada",now())); conn.commit(); result={"id":cur.lastrowid}; conn.close(); return jsonify(result),201
-        except sqlite3.IntegrityError: conn.close(); return jsonify(error="Ese link ya existe."),409
+        try: cur=conn.execute("INSERT INTO note_links(source_note_id,target_note_id,relationship,created_at) VALUES(?,?,?,?)",(note_id,target,data.get("relationship") or "Relacionada",now())); link_id=inserted_id(conn,cur,"note_links"); conn.commit(); result={"id":link_id}; conn.close(); return jsonify(result),201
+        except INTEGRITY_ERRORS: conn.close(); return jsonify(error="Ese link ya existe."),409
     rows=conn.execute("SELECT l.*,n.title,n.note_type FROM note_links l JOIN notes n ON n.id=l.target_note_id WHERE l.source_note_id=? UNION ALL SELECT l.id,l.target_note_id AS source_note_id,l.source_note_id AS target_note_id,l.relationship,l.created_at,n.title,n.note_type FROM note_links l JOIN notes n ON n.id=l.source_note_id WHERE l.target_note_id=? ORDER BY created_at DESC",(note_id,note_id)).fetchall(); result=[dict(r) for r in rows]; conn.close(); return jsonify(result)
 
 
@@ -285,11 +332,12 @@ def import_note(conn, data, project_map=None):
     project = data.get("project")
     if project and not project_id:
         conn.execute("INSERT OR IGNORE INTO projects(name,created_at,updated_at) VALUES(?,?,?)", (project, now(), now()))
-        project_id = conn.execute("SELECT id FROM projects WHERE name=?", (project,)).fetchone()[0]
+        project_id = count_value(conn.execute("SELECT id FROM projects WHERE name=?", (project,)).fetchone())
     stamp=now()
     cur=conn.execute("INSERT INTO notes(title,content,note_type,status,project_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)", (data.get("title", ""),content,data.get("note_type") or data.get("type") or "Idea",data.get("status") or "Inbox",project_id,data.get("source", ""),data.get("created_at") or stamp,data.get("updated_at") or stamp))
-    set_tags(conn,cur.lastrowid,data.get("tags",[]))
-    return cur.lastrowid
+    note_id=inserted_id(conn,cur,"notes")
+    set_tags(conn,note_id,data.get("tags",[]))
+    return note_id
 
 
 def import_backup(conn, data, replace=False):

@@ -2,6 +2,26 @@
 
 CORE es un second brain personal, offline y local-first. Funciona con Flask, SQLite y archivos Markdown compatibles con Obsidian.
 
+## Despliegue en Vercel
+
+La versión cloud usa **Postgres** mediante la variable `DATABASE_URL`; SQLite no sirve en Vercel porque el disco de las funciones es efímero. En Vercel, creá o conectá una base Postgres (por ejemplo Neon desde el Marketplace) y agregá su cadena de conexión como `DATABASE_URL` para **Production**, **Preview** y **Development**.
+
+Después importá el repositorio `AgustinPose/CORE` en Vercel. La plataforma detecta `app.py` como aplicación Flask y ejecuta las migraciones seguras al iniciar. No hace falta comando de build.
+
+Para desarrollo cloud local:
+
+```bash
+export DATABASE_URL='postgresql://...'
+pip install -r requirements.txt
+python app.py
+```
+
+Sin `DATABASE_URL`, CORE conserva SQLite en `data/core.db` para desarrollo local.
+
+### IA con Ollama, más adelante
+
+Ollama no puede ejecutarse dentro de Vercel. CORE podrá llamar a una instancia externa y privada de Ollama mediante una variable `CORE_OLLAMA_URL`; lo correcto es alojarla en tu Mac o un servidor con GPU y protegerla antes de exponerla a Vercel.
+
 ## Ejecutar en macOS
 
 ```bash
