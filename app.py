@@ -1,5 +1,6 @@
 import io
 import json
+import base64
 import os
 import re
 import sqlite3
@@ -25,6 +26,7 @@ VERCEL_SETUP_REQUIRED = bool(os.environ.get("VERCEL") and not DATABASE_URL)
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024
 
 
 class PostgresConnection:
@@ -63,6 +65,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS tags (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS note_tags (note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, tag_id BIGINT NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(note_id, tag_id))",
             "CREATE TABLE IF NOT EXISTS note_links (id BIGSERIAL PRIMARY KEY, source_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, target_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, relationship TEXT DEFAULT 'Relacionada', created_at TEXT NOT NULL, UNIQUE(source_note_id, target_note_id, relationship), CHECK(source_note_id != target_note_id))",
+            "CREATE TABLE IF NOT EXISTS note_images (id BIGSERIAL PRIMARY KEY, note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, filename TEXT NOT NULL, mime_type TEXT NOT NULL, data BYTEA NOT NULL, created_at TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title)", "CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type)", "CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status)", "CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id)", "CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at)", "CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at)"
         ]
         for statement in statements: conn.execute(statement)
@@ -91,6 +94,11 @@ def init_db():
       FOREIGN KEY(source_note_id) REFERENCES notes(id) ON DELETE CASCADE,
       FOREIGN KEY(target_note_id) REFERENCES notes(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS note_images (
+      id INTEGER PRIMARY KEY, note_id INTEGER NOT NULL, filename TEXT NOT NULL,
+      mime_type TEXT NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL,
+      FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
+    );
     CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);
     CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type);
     CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status);
@@ -116,10 +124,12 @@ def inserted_id(conn, cursor, table):
 INTEGRITY_ERRORS = (sqlite3.IntegrityError,) + ((psycopg.IntegrityError,) if psycopg else ())
 
 
-def row_note(conn, note):
+def row_note(conn, note, include_images=False):
     item = dict(note)
     item["project"] = item.pop("project_name", None)
     item["tags"] = [r["name"] for r in conn.execute("SELECT t.name FROM tags t JOIN note_tags nt ON nt.tag_id=t.id WHERE nt.note_id=? ORDER BY t.name", (note["id"],))]
+    if include_images:
+        item["images"] = [dict(r) for r in conn.execute("SELECT id, filename, mime_type, created_at FROM note_images WHERE note_id=? ORDER BY created_at", (note["id"],))]
     return item
 
 
@@ -128,7 +138,7 @@ NOTE_SQL = "SELECT n.*, p.name AS project_name FROM notes n LEFT JOIN projects p
 
 def get_note(conn, note_id):
     note = conn.execute(NOTE_SQL + " WHERE n.id=?", (note_id,)).fetchone()
-    return row_note(conn, note) if note else None
+    return row_note(conn, note, include_images=True) if note else None
 
 
 def payload():
@@ -283,8 +293,44 @@ def delete_link(link_id):
     conn=db(); conn.execute("DELETE FROM note_links WHERE id=?",(link_id,)); conn.commit(); conn.close(); return "",204
 
 
+@app.post("/api/notes/<int:note_id>/images")
+def upload_images(note_id):
+    files=[file for file in request.files.getlist("images") if file and file.filename]
+    if not files: return jsonify(error="Adjuntá al menos una imagen."),400
+    if len(files) > 5: return jsonify(error="Podés adjuntar hasta 5 imágenes por vez."),400
+    conn=db()
+    if not conn.execute("SELECT 1 FROM notes WHERE id=?",(note_id,)).fetchone(): conn.close(); return jsonify(error="Nota no encontrada."),404
+    existing=count_value(conn.execute("SELECT COUNT(*) FROM note_images WHERE note_id=?",(note_id,)).fetchone())
+    if existing + len(files) > 10: conn.close(); return jsonify(error="Cada nota admite hasta 10 imágenes."),400
+    saved=[]
+    for file in files:
+        if not (file.mimetype or "").startswith("image/"): conn.close(); return jsonify(error="Sólo se permiten archivos de imagen."),400
+        data=file.read()
+        if not data or len(data) > 4 * 1024 * 1024: conn.close(); return jsonify(error="Cada imagen debe pesar menos de 4 MB."),400
+        cur=conn.execute("INSERT INTO note_images(note_id,filename,mime_type,data,created_at) VALUES(?,?,?,?,?)",(note_id,Path(file.filename).name,file.mimetype,data,now()))
+        saved.append(inserted_id(conn,cur,"note_images"))
+    conn.commit(); result=get_note(conn,note_id); conn.close(); return jsonify(note=result, image_ids=saved),201
+
+
+@app.get("/api/images/<int:image_id>")
+def get_image(image_id):
+    conn=db(); image=conn.execute("SELECT data,mime_type,filename FROM note_images WHERE id=?",(image_id,)).fetchone(); conn.close()
+    if not image: return jsonify(error="Imagen no encontrada."),404
+    return Response(image["data"],mimetype=image["mime_type"],headers={"Content-Disposition":f'inline; filename="{image["filename"]}"',"Cache-Control":"public, max-age=31536000, immutable"})
+
+
+@app.delete("/api/images/<int:image_id>")
+def delete_image(image_id):
+    conn=db(); cur=conn.execute("DELETE FROM note_images WHERE id=?",(image_id,)); conn.commit(); conn.close()
+    if cur.rowcount == 0: return jsonify(error="Imagen no encontrada."),404
+    return "",204
+
+
 def export_data(conn):
-    return {"version":1,"exported_at":now(),"projects":[dict(r) for r in conn.execute("SELECT * FROM projects")],"notes":[row_note(conn,r) for r in conn.execute(NOTE_SQL)],"links":[dict(r) for r in conn.execute("SELECT * FROM note_links")]}
+    images=[]
+    for image in conn.execute("SELECT * FROM note_images"):
+        item=dict(image); item["data"]=base64.b64encode(item["data"]).decode("ascii"); images.append(item)
+    return {"version":2,"exported_at":now(),"projects":[dict(r) for r in conn.execute("SELECT * FROM projects")],"notes":[row_note(conn,r) for r in conn.execute(NOTE_SQL)],"links":[dict(r) for r in conn.execute("SELECT * FROM note_links")],"images":images}
 
 
 def md_note(note):
@@ -361,6 +407,12 @@ def import_backup(conn, data, replace=False):
         source=note_map.get(link.get("source_note_id")); target=note_map.get(link.get("target_note_id"))
         if source and target and source != target:
             conn.execute("INSERT OR IGNORE INTO note_links(source_note_id,target_note_id,relationship,created_at) VALUES(?,?,?,?)",(source,target,link.get("relationship") or "Relacionada",link.get("created_at") or now()))
+    for image in data.get("images",[]):
+        note_id=note_map.get(image.get("note_id"))
+        if not note_id or not image.get("data"): continue
+        try: binary=base64.b64decode(image["data"])
+        except (ValueError, TypeError): continue
+        conn.execute("INSERT INTO note_images(note_id,filename,mime_type,data,created_at) VALUES(?,?,?,?,?)",(note_id,image.get("filename") or "imagen",image.get("mime_type") or "image/jpeg",binary,image.get("created_at") or now()))
     return len(note_map) if note_map else len(data["notes"])
 
 

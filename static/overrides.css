@@ -40,3 +40,8 @@
 :root[data-theme="dark"] input[type="file"] { color: #c9d9d0; }
 :root[data-theme="dark"] input[type="file"]::file-selector-button { background: #294536; color: #eff8f2; border: 1px solid #557763; border-radius: 8px; padding: 8px 11px; margin-right: 10px; font: inherit; font-weight: 700; }
 input[type="checkbox"] { width: auto; accent-color: var(--green); vertical-align: middle; margin-right: 8px; }
+.image-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 10px 0 22px; }
+.note-image { position: relative; margin: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #fff; aspect-ratio: 1; }
+.note-image img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.image-remove { position: absolute; top: 8px; right: 8px; width: 32px; height: 32px; border: 0; border-radius: 50%; background: #17231dcc; color: #fff; font-size: 22px; line-height: 1; }
+:root[data-theme="dark"] .note-image { background: #18231e; }

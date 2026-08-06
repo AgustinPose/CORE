@@ -1,4 +1,4 @@
-import os, tempfile, unittest
+import io, os, tempfile, unittest
 os.environ['CORE_DB_PATH'] = tempfile.mktemp(suffix='.db')
 import app
 app.init_db()
@@ -39,5 +39,13 @@ class CoreAPITest(unittest.TestCase):
         notes=self.client.get('/api/notes').get_json()['notes']
         restored_one=next(note for note in notes if note['title']=='A')
         self.assertEqual(len(self.client.get(f"/api/notes/{restored_one['id']}/links").get_json()),1)
+
+    def test_upload_and_export_image(self):
+        note=self.client.post('/api/notes',json={'title':'Con foto','content':'Imagen adjunta'}).get_json()
+        uploaded=self.client.post(f"/api/notes/{note['id']}/images",data={'images':(io.BytesIO(b'fake-image'), 'foto.png', 'image/png')},content_type='multipart/form-data')
+        self.assertEqual(uploaded.status_code,201)
+        image_id=uploaded.get_json()['note']['images'][0]['id']
+        self.assertEqual(self.client.get(f'/api/images/{image_id}').data,b'fake-image')
+        self.assertEqual(len(self.client.get('/api/export/json').get_json()['images']),1)
 
 if __name__=='__main__': unittest.main()
