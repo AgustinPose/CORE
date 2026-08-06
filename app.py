@@ -5,6 +5,8 @@ import os
 import re
 import sqlite3
 import zipfile
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -66,6 +68,7 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS note_tags (note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, tag_id BIGINT NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY(note_id, tag_id))",
             "CREATE TABLE IF NOT EXISTS note_links (id BIGSERIAL PRIMARY KEY, source_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, target_note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, relationship TEXT DEFAULT 'Relacionada', created_at TEXT NOT NULL, UNIQUE(source_note_id, target_note_id, relationship), CHECK(source_note_id != target_note_id))",
             "CREATE TABLE IF NOT EXISTS note_images (id BIGSERIAL PRIMARY KEY, note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, filename TEXT NOT NULL, mime_type TEXT NOT NULL, data BYTEA NOT NULL, created_at TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS image_transcriptions (id BIGSERIAL PRIMARY KEY, image_id BIGINT NOT NULL UNIQUE REFERENCES note_images(id) ON DELETE CASCADE, text TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title)", "CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type)", "CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status)", "CREATE INDEX IF NOT EXISTS idx_notes_project ON notes(project_id)", "CREATE INDEX IF NOT EXISTS idx_notes_created ON notes(created_at)", "CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(updated_at)"
         ]
         for statement in statements: conn.execute(statement)
@@ -99,6 +102,11 @@ def init_db():
       mime_type TEXT NOT NULL, data BLOB NOT NULL, created_at TEXT NOT NULL,
       FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS image_transcriptions (
+      id INTEGER PRIMARY KEY, image_id INTEGER NOT NULL UNIQUE, text TEXT NOT NULL,
+      model TEXT NOT NULL, created_at TEXT NOT NULL,
+      FOREIGN KEY(image_id) REFERENCES note_images(id) ON DELETE CASCADE
+    );
     CREATE INDEX IF NOT EXISTS idx_notes_title ON notes(title);
     CREATE INDEX IF NOT EXISTS idx_notes_type ON notes(note_type);
     CREATE INDEX IF NOT EXISTS idx_notes_status ON notes(status);
@@ -129,7 +137,7 @@ def row_note(conn, note, include_images=False):
     item["project"] = item.pop("project_name", None)
     item["tags"] = [r["name"] for r in conn.execute("SELECT t.name FROM tags t JOIN note_tags nt ON nt.tag_id=t.id WHERE nt.note_id=? ORDER BY t.name", (note["id"],))]
     if include_images:
-        item["images"] = [dict(r) for r in conn.execute("SELECT id, filename, mime_type, created_at FROM note_images WHERE note_id=? ORDER BY created_at", (note["id"],))]
+        item["images"] = [dict(r) for r in conn.execute("SELECT i.id,i.filename,i.mime_type,i.created_at,t.text AS transcription FROM note_images i LEFT JOIN image_transcriptions t ON t.image_id=i.id WHERE i.note_id=? ORDER BY i.created_at", (note["id"],))]
     return item
 
 
@@ -324,6 +332,24 @@ def delete_image(image_id):
     conn=db(); cur=conn.execute("DELETE FROM note_images WHERE id=?",(image_id,)); conn.commit(); conn.close()
     if cur.rowcount == 0: return jsonify(error="Imagen no encontrada."),404
     return "",204
+
+
+@app.post("/api/images/<int:image_id>/transcribe")
+def transcribe_image(image_id):
+    api_key=os.environ.get("OPENAI_API_KEY")
+    if not api_key: return jsonify(error="La transcripción no está configurada. Agregá OPENAI_API_KEY en Vercel."),503
+    conn=db(); image=conn.execute("SELECT data,mime_type FROM note_images WHERE id=?",(image_id,)).fetchone()
+    if not image: conn.close(); return jsonify(error="Imagen no encontrada."),404
+    payload={"model":"gpt-5.6-luna","input":[{"role":"user","content":[{"type":"input_text","text":"Transcribí fielmente todo el texto visible de esta imagen. Conservá párrafos y saltos de línea. Devolvé solamente la transcripción, sin explicaciones. Si no hay texto legible, devolvé una cadena vacía."},{"type":"input_image","image_url":f"data:{image['mime_type']};base64,{base64.b64encode(image['data']).decode('ascii')}","detail":"original"}]}]}
+    request_data=json.dumps(payload).encode("utf-8")
+    try:
+        request_obj=urllib.request.Request("https://api.openai.com/v1/responses",data=request_data,headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"},method="POST")
+        with urllib.request.urlopen(request_obj,timeout=28) as response: result=json.loads(response.read())
+        text=result.get("output_text") or "".join(part.get("text","") for output in result.get("output",[]) for part in output.get("content",[]) if part.get("type")=="output_text")
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
+        conn.close(); return jsonify(error=f"No se pudo transcribir la imagen: {error}"),502
+    conn.execute("INSERT INTO image_transcriptions(image_id,text,model,created_at) VALUES(?,?,?,?) ON CONFLICT(image_id) DO UPDATE SET text=excluded.text,model=excluded.model,created_at=excluded.created_at",(image_id,text.strip(),"gpt-5.6-luna",now())); conn.commit(); conn.close()
+    return jsonify(image_id=image_id,text=text.strip())
 
 
 def export_data(conn):

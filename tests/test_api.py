@@ -47,5 +47,6 @@ class CoreAPITest(unittest.TestCase):
         image_id=uploaded.get_json()['note']['images'][0]['id']
         self.assertEqual(self.client.get(f'/api/images/{image_id}').data,b'fake-image')
         self.assertEqual(len(self.client.get('/api/export/json').get_json()['images']),1)
+        self.assertEqual(self.client.post(f'/api/images/{image_id}/transcribe').status_code,503)
 
 if __name__=='__main__': unittest.main()
