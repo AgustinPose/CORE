@@ -352,6 +352,34 @@ def transcribe_image(image_id):
     return jsonify(image_id=image_id,text=text.strip())
 
 
+@app.post("/api/notes/<int:note_id>/generate")
+def generate_from_note(note_id):
+    api_key=os.environ.get("OPENAI_API_KEY")
+    data=payload(); format_name=data.get("format")
+    if format_name not in ("Post", "Hilo", "Guion", "Resumen"): return jsonify(error="Formato de generación inválido."),400
+    if not api_key: return jsonify(error="La generación no está configurada. Agregá OPENAI_API_KEY en Vercel."),503
+    conn=db(); source=get_note(conn,note_id)
+    if not source: conn.close(); return jsonify(error="Nota no encontrada."),404
+    instructions={
+        "Post":"Escribí un post claro y valioso: título, apertura, desarrollo con ideas accionables y cierre.",
+        "Hilo":"Escribí un hilo: gancho inicial, publicaciones numeradas breves, desarrollo y cierre con llamada a la acción.",
+        "Guion":"Escribí un guion de video breve: Hook potente, Desarrollo con una estructura fácil de decir en voz alta y Cierre/CTA. Que suene natural, no robótico.",
+        "Resumen":"Resumí el contenido en una frase, ideas clave y próximas acciones concretas."
+    }[format_name]
+    prompt=f"{instructions}\n\nUsá sólo la información de la nota fuente. No menciones que recibiste una nota ni inventes datos. Respondé únicamente con el resultado final en español y Markdown.\n\nNOTA FUENTE:\n{source['content']}"
+    request_data=json.dumps({"model":"gpt-5.6-luna","input":prompt}).encode("utf-8")
+    try:
+        request_obj=urllib.request.Request("https://api.openai.com/v1/responses",data=request_data,headers={"Authorization":f"Bearer {api_key}","Content-Type":"application/json"},method="POST")
+        with urllib.request.urlopen(request_obj,timeout=28) as response: result=json.loads(response.read())
+        content=result.get("output_text") or "".join(part.get("text","") for output in result.get("output",[]) for part in output.get("content",[]) if part.get("type")=="output_text")
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
+        conn.close(); return jsonify(error=f"No se pudo generar el contenido: {error}"),502
+    if not content.strip(): conn.close(); return jsonify(error="La IA no devolvió contenido."),502
+    stamp=now(); cur=conn.execute("INSERT INTO notes(title,content,note_type,status,project_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",(f"{format_name}: {source['title'] or 'Sin título'}",content.strip(),"Borrador" if format_name=="Resumen" else format_name,"Inbox",source["project_id"],f"Generado desde la nota: {source['title'] or source['id']}",stamp,stamp)); generated_id=inserted_id(conn,cur,"notes")
+    set_tags(conn,generated_id,source["tags"]); conn.execute("INSERT OR IGNORE INTO note_links(source_note_id,target_note_id,relationship,created_at) VALUES(?,?,?,?)",(generated_id,note_id,"Amplía",stamp)); conn.commit(); generated=get_note(conn,generated_id); conn.close()
+    return jsonify(generated),201
+
+
 def export_data(conn):
     images=[]
     for image in conn.execute("SELECT * FROM note_images"):

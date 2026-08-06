@@ -64,7 +64,7 @@ async function showNote(id) {
 
 function transformModal(id) {
   const dialog=modal(`<div class="modal-head"><h2>Transformar nota</h2><button class="close">×</button></div><p class="meta">Crea una nota nueva; la original no se modifica.</p><div class="quick"><button data-new-transform="Post"><b>▤</b>Post</button><button data-new-transform="Hilo"><b>≡</b>Hilo</button><button data-new-transform="Guion"><b>▶</b>Guion</button><button data-new-transform="Resumen"><b>✦</b>Resumen</button></div>`);
-  dialog.querySelectorAll('[data-new-transform]').forEach(button=>button.onclick=async()=>{const source=await api(`notes/${id}`);const kind=button.dataset.newTransform;delete source.id;source.status='Inbox';source.note_type=kind==='Resumen'?'Borrador':kind;source.title=`${kind}: ${source.title || ''}`;const templates={Post:'## Idea principal\n\n## Desarrollo\n\n## Cierre',Hilo:'1/ Idea central\n\n2/ Desarrollo\n\n3/ Cierre',Guion:'## Hook\n\n## Desarrollo\n\n## Cierre / CTA',Resumen:'## Resumen en una frase\n\n## Ideas clave\n\n## Próximas acciones'};source.content=`# ${source.title}\n\n${templates[kind]}\n\n---\n\n## Nota de origen\n${source.content}`;dialog.remove();noteForm(source);});
+  dialog.querySelectorAll('[data-new-transform]').forEach(button=>button.onclick=async()=>{const kind=button.dataset.newTransform;button.disabled=true;button.textContent='Generando…';try{const generated=await api(`notes/${id}/generate`,{method:'POST',body:JSON.stringify({format:kind})});dialog.remove();toast(`${kind} generado`);showNote(generated.id);}catch(error){toast(error.message);button.disabled=false;button.textContent=kind;}});
 }
 
 async function more() {

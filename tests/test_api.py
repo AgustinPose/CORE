@@ -49,4 +49,8 @@ class CoreAPITest(unittest.TestCase):
         self.assertEqual(len(self.client.get('/api/export/json').get_json()['images']),1)
         self.assertEqual(self.client.post(f'/api/images/{image_id}/transcribe').status_code,503)
 
+    def test_generation_requires_configured_key(self):
+        note=self.client.post('/api/notes',json={'title':'Base','content':'Contenido base'}).get_json()
+        self.assertEqual(self.client.post(f"/api/notes/{note['id']}/generate",json={'format':'Guion'}).status_code,503)
+
 if __name__=='__main__': unittest.main()
